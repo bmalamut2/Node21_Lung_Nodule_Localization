@@ -1,0 +1,11 @@
+# Minimal runtime dependencies for `train_dino.py` and `test_dino.py`.
+torch
+torchvision
+transformers>=4.41.2
+safetensors
+numpy
+opencv-python
+albumentations
+torchmetrics
+matplotlib
+pycocotools
