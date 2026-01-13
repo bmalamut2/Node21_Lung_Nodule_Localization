@@ -18,8 +18,9 @@ CONFIG = {
     "test_ann": "Node21_Nodule_Bbox_Ann_test_2.json",
     "checkpoint_path": "current_best.pth", 
     "device": "cuda" if torch.cuda.is_available() else "cpu",
-    "model_name": "./dino_weights",
+    "model_name": "./dinov2_base",
     "target_size": (798, 798),
+    "deduplicate": True,
     "iou_threshold": 0.2,       # Hit criteria
     "score_threshold": 0.06,    # Minimum confidence to draw a box
     "num_classes": 2
@@ -77,7 +78,7 @@ class DINOFasterRCNN(torch.nn.Module):
             rpn_bg_iou_thresh=0.1,
             
             box_nms_thresh=0.3,
-            box_detections_per_img=10,
+            box_detections_per_img=5,
             box_score_thresh=0.06
         )
 
@@ -155,7 +156,7 @@ def calculate_froc(preds, targets, iou_thresh=0.1):
     return sens_final, diag, froc_auc
 
 class Node21Dataset(torch.utils.data.Dataset):
-    def __init__(self, root, img_dir, ann_file, processor):
+    def __init__(self, root, img_dir, ann_file, processor, deduplicate=True):
         self.root = root
         self.img_path = os.path.join(root, img_dir)
         self.processor = processor
@@ -163,32 +164,56 @@ class Node21Dataset(torch.utils.data.Dataset):
             coco = json.load(f)
         images = coco["images"]
         anns = coco["annotations"]
+        self.deduplicate = deduplicate
 
-        id_to_name = {img["id"]: img["file_name"] for img in images}
+        if deduplicate:
+            id_to_name = {img["id"]: img["file_name"] for img in images}
 
-        # Aggregate boxes per file_name (deduplicate repeated images)
-        boxes_by_name = {}
-        seen_ann = {}
-        for ann in anns:
-            fn = id_to_name.get(ann["image_id"])
-            if fn is None:
-                continue
-            key = (fn, tuple(ann["bbox"]))
-            if key in seen_ann:
-                continue
-            seen_ann[key] = True
-            boxes_by_name.setdefault(fn, []).append(ann["bbox"])
+            # Aggregate boxes per file_name (deduplicate repeated images)
+            boxes_by_key = {}
+            seen_ann = set()
+            for ann in anns:
+                fn = id_to_name.get(ann["image_id"])
+                if fn is None:
+                    continue
+                key = (fn, tuple(ann["bbox"]))
+                if key in seen_ann:
+                    continue
+                seen_ann.add(key)
+                boxes_by_key.setdefault(fn, []).append(ann["bbox"])
 
-        # Unique images by file_name
-        seen = {}
-        for img in images:
-            fn = img["file_name"]
-            if fn in seen:
-                continue
-            seen[fn] = {"file_name": fn, "height": img["height"], "width": img["width"]}
-        self.images = sorted(seen.values(), key=lambda x: x["file_name"])
-        self.boxes_by_name = boxes_by_name
-        self.image_labels = [1 if img["file_name"] in boxes_by_name else 0 for img in self.images]
+            # Unique images by file_name
+            seen = {}
+            for img in images:
+                fn = img["file_name"]
+                if fn in seen:
+                    continue
+                seen[fn] = {
+                    "file_name": fn,
+                    "height": img["height"],
+                    "width": img["width"],
+                    "key": fn,
+                }
+            self.images = sorted(seen.values(), key=lambda x: x["file_name"])
+        else:
+            # Keep all images and annotations as-is (no deduplication)
+            boxes_by_key = {}
+            for ann in anns:
+                image_id = ann["image_id"]
+                boxes_by_key.setdefault(image_id, []).append(ann["bbox"])
+
+            self.images = [
+                {
+                    "file_name": img["file_name"],
+                    "height": img["height"],
+                    "width": img["width"],
+                    "key": img["id"],
+                }
+                for img in images
+            ]
+
+        self.boxes_by_key = boxes_by_key
+        self.image_labels = [1 if img["key"] in boxes_by_key else 0 for img in self.images]
 
     def __len__(self):
         return len(self.images)
@@ -196,6 +221,7 @@ class Node21Dataset(torch.utils.data.Dataset):
     def __getitem__(self, idx):
         img_rec = self.images[idx]
         file_name = img_rec["file_name"]
+        img_key = img_rec["key"]
         img_path = os.path.join(self.img_path, file_name)
         image_np = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
         if image_np is None:
@@ -205,7 +231,7 @@ class Node21Dataset(torch.utils.data.Dataset):
         image_rgb = cv2.cvtColor(image_np, cv2.COLOR_GRAY2RGB)
         
         boxes = []
-        for x, y, w, h in self.boxes_by_name.get(file_name, []):
+        for x, y, w, h in self.boxes_by_key.get(img_key, []):
             if w > 0 and h > 0:
                 boxes.append([x, y, x + w, y + h])
 
@@ -245,11 +271,32 @@ def run_inference():
     processor = AutoImageProcessor.from_pretrained(CONFIG['model_name'])
 
     model = DINOFasterRCNN(num_classes=CONFIG['num_classes'])
-    model.load_state_dict(torch.load(CONFIG['checkpoint_path'], map_location=CONFIG['device']))
+    ckpt = torch.load(CONFIG['checkpoint_path'], map_location=CONFIG['device'])
+    state_dict = ckpt
+    if isinstance(ckpt, dict):
+        for key in ("model_state_dict", "state_dict", "model"):
+            if key in ckpt and isinstance(ckpt[key], dict):
+                state_dict = ckpt[key]
+                break
+    try:
+        model.load_state_dict(state_dict)
+    except RuntimeError:
+        # Handle common "module." prefix from DDP checkpoints
+        if isinstance(state_dict, dict) and any(k.startswith("module.") for k in state_dict.keys()):
+            stripped = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+            model.load_state_dict(stripped)
+        else:
+            raise
     model.to(CONFIG['device'])
     model.eval()
 
-    full_dataset = Node21Dataset(CONFIG['data_root'], CONFIG['images_dir'], CONFIG['test_ann'], processor)
+    full_dataset = Node21Dataset(
+        CONFIG['data_root'],
+        CONFIG['images_dir'],
+        CONFIG['test_ann'],
+        processor,
+        deduplicate=CONFIG["deduplicate"],
+    )
     loader = torch.utils.data.DataLoader(full_dataset, batch_size=1, shuffle=False)
 
     results = []
@@ -414,8 +461,23 @@ def save_visual(result_item, title, filename):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", default=CONFIG["checkpoint_path"], help="Path to model checkpoint")
+    dedup_group = parser.add_mutually_exclusive_group()
+    dedup_group.add_argument(
+        "--deduplicate",
+        dest="deduplicate",
+        action="store_true",
+        help="Deduplicate repeated images/annotations by file_name",
+    )
+    dedup_group.add_argument(
+        "--no-deduplicate",
+        dest="deduplicate",
+        action="store_false",
+        help="Keep duplicate images/annotations as-is",
+    )
+    parser.set_defaults(deduplicate=CONFIG["deduplicate"])
     args = parser.parse_args()
     CONFIG["checkpoint_path"] = args.checkpoint
+    CONFIG["deduplicate"] = args.deduplicate
     top3, bot3, metrics = run_inference()
 
     print("\n--- SAVING RESULTS ---")
