@@ -21,16 +21,28 @@ CONFIG = {
     "lr_backbone": 1e-5,                   
     "lr_head": 1e-4,                       
     "warmup_steps": 165,                   
-    "epochs": 35,
+    "epochs": 30,
+    "checkpoint_every": 5,
     "device": "cuda" if torch.cuda.is_available() else "cpu",
     "num_classes": 2,                      # Background + Nodule
-    "model_name": "./dino_weights",
+    "model_name": "./dinov2_base",
     "target_size": (798, 798),           
-    "iou_threshold": 0.3,                  
+    "iou_threshold": 0.2,                  
     "seed": 42
 }
 
 print(f"Running on: {CONFIG['device']}")
+
+def unique_checkpoint_path(path):
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    i = 1
+    while True:
+        candidate = f"{root}_{i}{ext}"
+        if not os.path.exists(candidate):
+            return candidate
+        i += 1
 
 def get_train_transforms():
     return A.Compose([
@@ -417,6 +429,22 @@ def main():
         train_indices = perm[:train_size].tolist()
         val_indices = perm[train_size:].tolist()
 
+        # Remove duplicate images from validation (by file_name), including overlap with train
+        train_file_names = {
+            dataset_train.images[idx]["file_name"] for idx in train_indices
+        }
+        seen_val_file_names = set()
+        filtered_val_indices = []
+        for idx in val_indices:
+            file_name = dataset_train.images[idx]["file_name"]
+            if file_name in train_file_names:
+                continue
+            if file_name in seen_val_file_names:
+                continue
+            seen_val_file_names.add(file_name)
+            filtered_val_indices.append(idx)
+        val_indices = filtered_val_indices
+
         # Build datasets with/without augmentation
         dataset_train_split = dataset_train
         dataset_val_split = Node21Dataset(
@@ -473,9 +501,7 @@ def main():
     base_lrs = [pg["lr"] for pg in optimizer.param_groups]  
     lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=8, gamma=0.5)
 
-    best_map40 = -1.0
-    best_map50_at_best = -1.0
-    best_map75_at_best = -1.0
+    lowest_val_loss = float('inf')
     train_loss_history = []
     val_loss_history = []
     froc_history = []
@@ -547,35 +573,36 @@ def main():
         
         # Save Best Model
         save_best = False
-        if val_maps['map_40'] is not None and val_maps['map_40'] > best_map40:
+        if val_loss < lowest_val_loss:
+            lowest_val_loss = val_loss
             save_best = True
-        elif val_maps['map_40'] == best_map40 and val_maps['map_50'] > best_map50_at_best:
-            save_best = True
-        elif val_maps['map_40'] == best_map40 and val_maps['map_50'] == best_map50_at_best and val_maps['map_75'] > best_map75_at_best:
-            save_best = True
+        
+        checkpoint_state = {
+            'epoch': epoch,
+            'model_state_dict': model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'lr_scheduler_state_dict': lr_scheduler.state_dict(),
+            'loss': epoch_loss,
+        }
 
         if save_best:
             best_map40 = val_maps['map_40']
             best_map50_at_best = val_maps['map_50']
             best_map75_at_best = val_maps['map_75']
             torch.save(model.state_dict(), "best_node21_dino.pth")
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'lr_scheduler_state_dict': lr_scheduler.state_dict(),
-                'loss': epoch_loss,
-            }, "best_checkpoint.pth")
-            print(">>> New Best Model Saved (by mAP@40) <<<")
+            torch.save(checkpoint_state, "best_checkpoint.pth")
+            print(">>> New Best Model Saved (by validation loss) <<<")
+
+        # Save Periodic Checkpoint (do not overwrite)
+        checkpoint_every = CONFIG.get("checkpoint_every", 0)
+        if checkpoint_every and (epoch + 1) % checkpoint_every == 0:
+            ckpt_path = f"checkpoint_epoch_{epoch+1}.pth"
+            ckpt_path = unique_checkpoint_path(ckpt_path)
+            torch.save(checkpoint_state, ckpt_path)
+            print(f">>> Checkpoint saved: {ckpt_path} <<<")
         
         # Save Latest Checkpoint
-        torch.save({
-            'epoch': epoch,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'lr_scheduler_state_dict': lr_scheduler.state_dict(),
-            'loss': epoch_loss,
-        }, "latest_checkpoint.pth")
+        torch.save(checkpoint_state, "latest_checkpoint.pth")
         print("--------------------------------------------------\n")
 
 if __name__ == "__main__":
